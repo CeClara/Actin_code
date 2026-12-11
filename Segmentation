@@ -1,1072 +1,577 @@
+"""
+Actin persistence length: automatic stack analysis (no Ilastik).
+Adapted from the supplied Warwick teaching code. New/changed sections marked.
+Original end-to-end model, spline fitting, coordinate ordering and sliding-window
+method retained. See the comments at each modified section.
 
+Run: python Actin_Lab3_Random10.py
+Install once in your Python environment:
+    python -m pip install numpy pandas matplotlib scipy scikit-image tifffile openpyxl
+"""
 import math
+import random
 import re
 from pathlib import Path
 from io import BytesIO
 from zipfile import ZipFile
 import xml.etree.ElementTree as ET
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-
 from tifffile import TiffFile, imwrite
 from scipy.ndimage import convolve
 from scipy.interpolate import splprep, splev
 from scipy.optimize import curve_fit
-
 from skimage.filters import gaussian, sato, apply_hysteresis_threshold
 from skimage.morphology import remove_small_objects, skeletonize
 from skimage.measure import label, regionprops
 from skimage.segmentation import clear_border
 
-
-# ============================================================
-# NEW: USER SETTINGS
-# ============================================================
-
-INPUT_PATH = Path(__file__).resolve().parent / "3A"
-CONDITION = "3A"
-OUTPUT_DIR = Path(__file__).resolve().parent / "Actin_results"
-
-PIXEL_SIZE_OVERRIDE = None
-
-SAVE_STACKS = True
-SHOW_METHODOLOGY = True
-
-PREVIEW_INDEX = 0  # 0 = 3A1, 1 = 3A2, etc.
-PREVIEW_CROP = None  # None = entire image
-
-# Segmentation parameters
+# ===== NEW: USER SETTINGS (edit these only for routine runs) =====
+# CHANGED: process every condition from the Lab 3 folder.
+BASE_DIR = Path(__file__).resolve().parent
+LAB_FOLDER = BASE_DIR / "Lab 3"  # folder next to this script
+OUTPUT_DIR = BASE_DIR / "Actin_results"  # supplementary CSVs and optional images
+CONDITIONS = {
+    "3A": "0 mM MgCl2",
+    "3B": "10 mM MgCl2",
+    "3C": "20 mM MgCl2",
+    "3D": "40 mM MgCl2",
+    "3E": "0 mM KCl",
+    "3F": "50 mM KCl",
+    "3G": "100 mM KCl",
+    "3H": "200 mM KCl",
+}
+# NEW: choose exactly 10 images per condition, before segmentation or fitting.
+IMAGES_PER_CONDITION = 10  # Set to None to analyse every eligible image instead.
+RANDOM_SEED = 42  # Fixed seed; choose once, do not change based on results.
+# Optional objective QC exclusions: use exact relative paths printed by the script.
+# Example: {"3A": ["3A1/3A1_MMStack_Pos0.ome.tif"]}
+EXCLUDED_IMAGES = {
+    "3C": ["C not worked/C not worked_MMStack_Pos0.ome.tif"]
+}  # Acquisition labelled failed; no discernible filaments in image.
+PIXEL_SIZE_OVERRIDE = None  # only set if no metadata exists; units: micrometres/pixel
+SAVE_STACKS = False   # True if you also want the raw, segmented and skeleton TIFF stacks
+SHOW_METHODOLOGY = False  # True to display and save image-processing stages
+PREVIEW_CONDITION = "3A"  # which condition to preview, or None to preview all
+PREVIEW_INDEX = 0     # zero-based: 0 = first image, 13 = 3A14
+PREVIEW_CROP = None  # optional (x0, y0, x1, y1) in pixels; same crop in all panels
+# Automatic segmentation: use the same settings across comparable samples.
 BACKGROUND_SIGMA = 15
-DENOISE_SIGMA = 2.0
-MASK_SMOOTH_SIGMA = 1.5  # NEW: reduces jagged branches
-
+DENOISE_SIGMA = 2.0  # CHANGED: slightly stronger noise suppression
+MASK_SMOOTH_SIGMA = 1.5  # NEW: smooth mask edges; set to 0 to disable
 SATO_SIGMAS = [2, 3, 4]
-LOW_THRESHOLD = 2.0
+LOW_THRESHOLD = 2.0  # median + multiplier * robust standard deviation
 HIGH_THRESHOLD = 3.0
-MIN_MASK_AREA = 150
+MIN_MASK_AREA = 150  # pixels (same as supplied code)
+FIT_MAX_LENGTH = 10  # micrometres, as in supplied code
+# ===============================================================
 
-FIT_MAX_LENGTH = 10
-
-
-# ============================================================
-# NEW: AUTOMATIC IMAGE STACK LOADING
-# ============================================================
-
+# NEW: load one condition from a folder, zip or TIFF stack; sort numerically.
 def natural_key(name):
-    return [
-        int(t) if t.isdigit() else t.lower()
-        for t in re.split(r"(\d+)", str(name))
-    ]
-
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(name))]
 
 def read_tiff(source, name):
-
     with TiffFile(source, name=Path(name).name) as tif:
-
         series = tif.series[0]
         arr = series.asarray()
         axes = series.axes
-
+        # Reject ambiguous multichannel/z images instead of silently mixing them.
+        # NEW: Z-stacks are repeated focal planes, not independent 2D fields.
+        if axes == "ZYX" and arr.ndim == 3:
+            return None, None
         if arr.ndim == 2 and axes == "YX":
             arr = arr[None, :, :]
-
         elif arr.ndim != 3 or axes not in ("TYX", "IYX", "QYX"):
-            raise ValueError(
-                f"{name}: expected grayscale image or stack, "
-                f"got {axes}, {arr.shape}"
-            )
-
+            raise ValueError(f"{name}: expected grayscale YX or frame stack; got {axes}, {arr.shape}")
         scale = None
-
         if tif.ome_metadata:
-
             root = ET.fromstring(tif.ome_metadata)
             pix = root.find(".//{*}Pixels")
-
-            if (
-                pix is not None
-                and "PhysicalSizeX" in pix.attrib
-                and "PhysicalSizeY" in pix.attrib
-            ):
-
+            if pix is not None and "PhysicalSizeX" in pix.attrib and "PhysicalSizeY" in pix.attrib:
                 sizes = []
-
                 for axis in ("X", "Y"):
-
                     unit = pix.get(f"PhysicalSize{axis}Unit", "µm")
-
-                    factors = {
-                        "µm": 1,
-                        "um": 1,
-                        "nm": 0.001,
-                        "mm": 1000
-                    }
-
+                    factors = {"µm": 1, "um": 1, "nm": 0.001, "mm": 1000}
                     if unit not in factors:
-                        raise ValueError(
-                            f"Unsupported pixel size unit: {unit}"
-                        )
-
-                    sizes.append(
-                        float(pix.get(f"PhysicalSize{axis}"))
-                        * factors[unit]
-                    )
-
+                        raise ValueError(f"{name}: unsupported pixel size unit {unit}")
+                    sizes.append(float(pix.get(f"PhysicalSize{axis}")) * factors[unit])
                 if not np.isclose(*sizes):
-                    raise ValueError("Unequal X and Y pixel sizes.")
-
+                    raise ValueError(f"{name}: unequal X/Y pixel sizes; original model assumes square pixels")
                 scale = sizes[0]
-
         return arr, scale
 
-
 def load_stack(path):
-
     path = Path(path)
-    images, names, scales = [], [], []
-
+    images, names, scales, excluded = [], [], [], []
     def append(source, name):
-
         arr, scale = read_tiff(source, name)
-
+        if arr is None:
+            excluded.append(name)
+            print(f"Skipping Z-stack (not a separate 2D field): {name}", flush=True)
+            return
         images.extend(arr)
-
-        names.extend([
-            name if len(arr) == 1 else f"{name}, frame {i+1}"
-            for i in range(len(arr))
-        ])
-
+        names.extend([name if len(arr) == 1 else f"{name}, frame {i+1}" for i in range(len(arr))])
         scales.append(scale)
-
-    # Load images from folders and subfolders
     if path.is_dir():
-
-        files = sorted(
-            [
-                p for p in path.rglob("*")
-                if p.is_file()
-                and p.suffix.lower() in (".tif", ".tiff")
-            ],
-            key=natural_key
-        )
-
+        files = sorted([p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in (".tif", ".tiff")], key=natural_key)
         for p in files:
             append(p, str(p.relative_to(path)))
-
-    # Alternatively load images from a ZIP file
     elif path.suffix.lower() == ".zip":
-
         with ZipFile(path) as z:
-
-            files = sorted(
-                [
-                    n for n in z.namelist()
-                    if n.lower().endswith((".tif", ".tiff"))
-                    and "__MACOSX" not in n
-                    and not Path(n).name.startswith("._")
-                ],
-                key=natural_key
-            )
-
+            files = sorted([n for n in z.namelist() if n.lower().endswith((".tif", ".tiff")) and "__MACOSX" not in n and not Path(n).name.startswith("._")], key=natural_key)
             for n in files:
                 append(BytesIO(z.read(n)), n)
-
-    # Alternatively load an existing TIFF stack
     elif path.suffix.lower() in (".tif", ".tiff"):
-
         append(path, path.name)
-
     else:
-        raise ValueError("Choose a TIFF folder, ZIP or TIFF stack.")
-
+        raise ValueError(f"Choose a TIFF folder, ZIP or TIFF stack: {path}")
     if not images:
         raise ValueError(f"No TIFF images found in {path}")
-
     if len({im.shape for im in images}) != 1:
-        raise ValueError("Images have different dimensions.")
-
+        raise ValueError("Images have different dimensions; do not resize for physical measurements.")
     known = [v for v in scales if v is not None]
-
     if known and not np.allclose(known, known[0]):
-        raise ValueError("Images have inconsistent pixel sizes.")
-
+        raise ValueError("Images have inconsistent metadata pixel sizes.")
     if PIXEL_SIZE_OVERRIDE is not None:
-
         scale = float(PIXEL_SIZE_OVERRIDE)
-
         if known and not np.isclose(scale, known[0]):
-            raise ValueError("Override conflicts with image metadata.")
-
+            raise ValueError("Override conflicts with OME pixel size. Check metadata.")
     elif len(known) != len(scales):
-
-        raise ValueError(
-            "Missing pixel scale. Check image metadata "
-            "and set PIXEL_SIZE_OVERRIDE."
-        )
-
+        raise ValueError("Missing OME pixel scale in at least one TIFF. Verify the metadata, then set PIXEL_SIZE_OVERRIDE.")
     else:
         scale = known[0]
-
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("Pixel scale must be positive.")
+    return np.stack(images), names, scale, excluded
 
-    return np.stack(images), names, scale
+# NEW: reproducible random sampling without replacement.
+def select_images(Image, names, condition):
+    excluded = set(EXCLUDED_IMAGES.get(condition, []))
+    unknown = excluded.difference(names)
+    if unknown:
+        raise ValueError(f"Unknown QC exclusion path(s) in {condition}: {sorted(unknown)}")
+    eligible = [i for i, name in enumerate(names) if name not in excluded]
+    if IMAGES_PER_CONDITION is None:
+        selected = eligible
+    else:
+        if len(eligible) < IMAGES_PER_CONDITION:
+            raise ValueError(f"{condition}: only {len(eligible)} eligible images; need {IMAGES_PER_CONDITION}")
+        # A fresh, reproducible RNG per condition; missing conditions will not affect others.
+        rng = random.Random(f"{RANDOM_SEED}:{condition}")
+        selected = sorted(rng.sample(eligible, IMAGES_PER_CONDITION))
+    chosen = set(selected)
+    manifest = pd.DataFrame([
+        {"condition": condition, "image": name,
+         "status": "selected" if i in chosen else
+                   ("excluded by QC" if name in excluded else "not randomly selected"),
+         "random_seed": RANDOM_SEED,
+         "reason": ("Acquisition labelled failed; no discernible filaments"
+                    if condition == "3C" and name == "C not worked/C not worked_MMStack_Pos0.ome.tif" and name in excluded
+                    else "User-defined QC exclusion" if name in excluded else "")}
+        for i, name in enumerate(names)
+    ])
+    print(f"{condition}: selected {len(selected)} of {len(eligible)} eligible images (seed {RANDOM_SEED})")
+    for i in selected:
+        print(f"  Selected: {names[i]}")
+    return Image[selected], [names[i] for i in selected], manifest
 
 
-# ============================================================
-# CHANGED: AUTOMATIC SEGMENTATION WITHOUT ILASTIK
-# ============================================================
-
-# References:
-# https://github.com/scikit-image/scikit-image
+# ===== CHANGED: automatic segmentation (replaces Ilastik) =====
+# Retains Gaussian + Sato ridge enhancement from the original notebook.
+# API references (not copied third-party code):
+# https://github.com/scikit-image/scikit-image/blob/main/src/skimage/filters/ridges.py
 # https://scikit-image.org/docs/stable/api/skimage.filters.html
-
+# Robust threshold + hysteresis instead of slow radius-300 local Otsu.
 def segmentation(im):
-
     im = im.astype(np.float32)
-
-    # Limit influence of extremely bright pixels
-    im = np.minimum(im, np.percentile(im, 99.95))
-
-    # Remove uneven background illumination
-    background_gaussian = gaussian(
-        im,
-        sigma=BACKGROUND_SIGMA,
-        preserve_range=True
-    )
-
-    corrected = (
-        (im - background_gaussian)
-        / np.sqrt(np.maximum(background_gaussian, 1))
-    )
-
-    # CHANGED: increased Gaussian smoothing
-    corrected = gaussian(
-        corrected,
-        sigma=DENOISE_SIGMA,
-        preserve_range=True
-    )
-
-    # Enhance filament-like structures
-    satoFilt = sato(
-        corrected,
-        black_ridges=False,
-        sigmas=SATO_SIGMAS
-    )
-
+    im = np.minimum(im, np.percentile(im, 99.95))  # limit hot-pixel influence
+    background_gaussian = gaussian(im, sigma=BACKGROUND_SIGMA, preserve_range=True)
+    corrected = (im - background_gaussian) / np.sqrt(np.maximum(background_gaussian, 1))
+    corrected = gaussian(corrected, sigma=DENOISE_SIGMA, preserve_range=True)
+    satoFilt = sato(corrected, black_ridges=False, sigmas=SATO_SIGMAS)
     median = np.median(satoFilt)
-
-    robust_sd = (
-        1.4826 * np.median(np.abs(satoFilt - median))
-    )
-
+    robust_sd = 1.4826 * np.median(np.abs(satoFilt - median))
     if robust_sd <= 0 or not np.isfinite(robust_sd):
         return np.zeros(im.shape, dtype=bool)
-
     binary_mask = apply_hysteresis_threshold(
-        satoFilt,
-        median + LOW_THRESHOLD * robust_sd,
+        satoFilt, median + LOW_THRESHOLD * robust_sd,
         median + HIGH_THRESHOLD * robust_sd
     )
-
-    # NEW: remove narrow protrusions and jagged edges
+    # NEW: suppress narrow, jagged protrusions before skeletonisation.
+    # Re-threshold the smoothed mask; no gap-closing or artificial reconnection.
     if MASK_SMOOTH_SIGMA > 0:
-
-        binary_mask = gaussian(
-            binary_mask.astype(np.float32),
-            sigma=MASK_SMOOTH_SIGMA,
-            preserve_range=True
-        ) > 0.5
-
-    return binary_mask
+        binary_mask = gaussian(binary_mask.astype(np.float32),
+                               sigma=MASK_SMOOTH_SIGMA,
+                               preserve_range=True) > 0.5
+    return binary_mask  # boolean mask: True = filament, False = background
 
 
-# ============================================================
-# ORIGINAL: REMOVE INTERSECTIONS AND SHORT SKELETONS
-# ============================================================
+# ===== ORIGINAL: short spur / intersection removal =====
+def remove_intersections_n_short_skeletons(binary, max_spur_length=5):
 
-def remove_intersections_n_short_skeletons(
-    binary,
-    max_spur_length=5
-):
-
+    '''remove short side branches (spurs) formed by improper skeletonization before detecting intersections'''
     skel = binary.astype(bool)
 
     kernel = np.ones((3, 3), int)
     kernel[1, 1] = 0
+    n_neighbours = convolve(skel.astype(int), kernel, mode='constant') * skel    #count number of bright neighbours for every pixel
 
-    n_neighbours = convolve(
-        skel.astype(int),
-        kernel,
-        mode="constant"
-    ) * skel
+    junctions = skel & (n_neighbours >= 3)    # image of junctions (pixels with 3+ neighbours)
+    endpoints = skel & (n_neighbours == 1)    # image of free branch ends (pixels just with 1 neighbour)
 
-    junctions = skel & (n_neighbours >= 3)
-    endpoints = skel & (n_neighbours == 1)
-
-    branches = label(
-        skel & ~junctions,
-        connectivity=2
-    )
-
-    near_junction = convolve(
-        junctions.astype(int),
-        np.ones((3, 3), int),
-        mode="constant"
-    ) > 0
+    branches = label(skel & ~junctions, connectivity=2)    #split skeleton at junctions and label each branch
+    near_junction = convolve(junctions.astype(int), np.ones((3, 3), int), mode='constant') > 0    #8 neighboured pixels adjacent to a junction and the junction pixel itself
 
     pruned = skel.copy()
-
-    # Remove short side branches
-    for b in range(1, branches.max() + 1):
-
+    for b in range(1, branches.max() + 1):    #loop through each branch
         branch = branches == b
+        if branch.sum() <= max_spur_length and (branch & endpoints).any() and (branch & near_junction).any():  # detect whether the bracnch is a short side branch
+            pruned[branch] = False    #remove short side branch touching a junction
 
-        if (
-            branch.sum() <= max_spur_length
-            and (branch & endpoints).any()
-            and (branch & near_junction).any()
-        ):
-
-            pruned[branch] = False
-
-    pruned = skeletonize(pruned)
+    pruned = skeletonize(pruned)    #clean up any 1-pixel stub left at the junction
 
     img = np.zeros(pruned.shape)
-    img[pruned == True] = 1
+    img[pruned == True] = 1    #convert boolean to binary image (0s and 1s)
 
-    # Detect intersection points and set to zero
+    '''detect intersection points and set to zero'''
     pnts = np.argwhere(img == 1)
-
     for i, p in enumerate(pnts):
-
         y = p[0]
         x = p[1]
-
-        n = (
-            img[y-1, x]
-            + img[y-1, x-1]
-            + img[y-1, x+1]
-            + img[y, x-1]
-            + img[y, x+1]
-            + img[y+1, x]
-            + img[y+1, x-1]
-            + img[y+1, x+1]
-        )
-
+        n = 0
+        n = img[y-1,x] + img[y-1,x-1] + img[y-1,x+1] + img[y,x-1] + img[y,x+1] + img[y+1,x] + img[y+1,x-1] + img[y+1,x+1]    # n = number of bright neighbours
         if n >= 3:
+            img[y,x] = 0; img[y-1,x] = 0; img[y-1,x-1] = 0; img[y-1,x+1] = 0; img[y,x-1] = 0; img[y,x+1] = 0; img[y+1,x] = 0; img[y+1,x-1] = 0; img[y+1,x+1] = 0
 
-            img[y-1:y+2, x-1:x+2] = 0
-
-    img = clear_border(img)
-
-    label_image = label(img)
+    img = clear_border(img)    #remove actin filaments touching the image border
+    label_image = label(img)    #label actin filaments to identify individual filaments
     labelMAX = np.max(label_image)
 
-    # Remove short filaments after intersection removal
-    for l in range(1, labelMAX + 1):
-
+    '''remove short filaments produced after removal of intersection points'''
+    for l in range(1, labelMAX + 1):    #loop through each actin filament
         coordinates = np.argwhere(label_image == l)
-
         if len(coordinates) < 12:
-
-            img[
-                coordinates[:, 0],
-                coordinates[:, 1]
-            ] = 0
+            img[coordinates[:, 0], coordinates[:, 1]] = 0    #set pixels of short filaments to zero
+        else:
+            pass
 
     return img
 
-
-# ============================================================
-# CHANGED: SKELETONISATION
-# ============================================================
-
+# ===== CHANGED: accepts boolean masks instead of Ilastik's 1/2 labels =====
 def skeletonization(seg):
-
-    rm_SO = remove_small_objects(
-        seg.astype(bool),
-        min_size=MIN_MASK_AREA,
-        connectivity=1
-    )
-
+    rm_SO = remove_small_objects(seg.astype(bool), min_size=MIN_MASK_AREA, connectivity=1)
+    # Remove complete objects touching image edge before skeletonisation.
     rm_SO = clear_border(rm_SO)
-
     skel_a = skeletonize(rm_SO)
-
-    # Remove edge pixels
-    skel_a[[0, -1], :] = False
-    skel_a[:, [0, -1]] = False
-
+    # Preserve original one-pixel border safety for neighbour indexing.
+    skel_a[[0,-1], :] = False
+    skel_a[:, [0,-1]] = False
     skel = remove_intersections_n_short_skeletons(skel_a)
-
     return skel.astype(bool)
 
 
-# ============================================================
-# ORIGINAL: ORDER FILAMENT COORDINATES
-# ============================================================
+# ===== ORIGINAL: coordinate ordering, spline smoothing and model =====
+def ordered_coordinates(img, l, pnts):   # l = label number of an actin filament, pnts= pixel coordinates of the same actin filament
 
-def ordered_coordinates(img, l, pnts):
+  ''' Find the extreme end pixel coordinate  of each filament skeleton'''
+  i_extremes = []
+  for i, p in enumerate(pnts):
+      y = p[0]
+      x = p[1]
+      n = 0
+      n = img[y-1,x] + img[y-1,x-1] + img[y-1,x+1] + img[y,x-1] + img[y,x+1] + img[y+1,x] + img[y+1,x-1] + img[y+1,x+1]
+      if n/l == 1:
+          i_extremes.append(i)
+  if len(i_extremes) >0:  # extreme point for open filament tracks
+      ind = i_extremes[0]
+  else:                   # extreme point for closed filament tracks like circles
+      ind = 0
 
-    i_extremes = []
+  ''' use the extreme point (pixel coordinate) to order all the pixel coordinates of the filament'''
+  points = list(zip(pnts.T[1], pnts.T[0]))
+  points_new = [ points.pop(ind) ]  # initialize a new list of points with the known first point
+  pcurr      = points_new[-1]       # initialize the current point (as the known point)
+  while len(points)>0:
+      d      = np.linalg.norm(np.array(points) - np.array(pcurr), axis=1)  # distances between pcurr and all other remaining points
+      ind    = d.argmin()                   # index of the closest point
+      points_new.append( points.pop(ind) )  # append the closest point to points_new
+      pcurr  = points_new[-1]               # update the current point
 
-    # Identify filament endpoints
-    for i, p in enumerate(pnts):
+  return np.array(points_new)
 
-        y = p[0]
-        x = p[1]
+def polynomial_curve_fit(c_ordered, sm):   #sm= smoothening parameter
 
-        n = (
-            img[y-1, x]
-            + img[y-1, x-1]
-            + img[y-1, x+1]
-            + img[y, x-1]
-            + img[y, x+1]
-            + img[y+1, x]
-            + img[y+1, x-1]
-            + img[y+1, x+1]
-        )
+  tck, u = splprep(c_ordered.T, u = None, s = sm)    #parameters of the fitted smooth polynomial curve
+  u_new = np.linspace(u.min(), u.max(), len(c_ordered)*4)   #create the base array with desired length for extracting the smooth curve coordinates
+  x_new, y_new = splev(u_new, tck)  #new coordinates from the fitted smooth polynomial curve
 
-        if n / l == 1:
-            i_extremes.append(i)
+  return x_new, y_new
 
-    if len(i_extremes) > 0:
-        ind = i_extremes[0]
+def dl(x,y):  # a distance function which will be used to calculate the contour length of each filament
+  
+  dl = np.sum(np.array([math.dist((x[i-1],y[i-1]), (x[i],y[i])) for i in range(1,len(x))]))
 
-    else:
-        ind = 0
+  return dl*PixelScale
 
-    # Order coordinates according to nearest neighbour
-    points = list(zip(pnts.T[1], pnts.T[0]))
+def PersistenceLengthFunction(x, Lp): #definition of equation 1 mentioned in the beginning of the notebook
+  y = 8*(Lp**2)* (np.exp(-(x/(2*Lp)))-1 + (x/(2*Lp)) )
+  return y
 
-    points_new = [points.pop(ind)]
-
-    pcurr = points_new[-1]
-
-    while len(points) > 0:
-
-        d = np.linalg.norm(
-            np.array(points) - np.array(pcurr),
-            axis=1
-        )
-
-        ind = d.argmin()
-
-        points_new.append(points.pop(ind))
-
-        pcurr = points_new[-1]
-
-    return np.array(points_new)
-
-
-# ============================================================
-# ORIGINAL: POLYNOMIAL CURVE FITTING
-# ============================================================
-
-def polynomial_curve_fit(c_ordered, sm):
-
-    tck, u = splprep(
-        c_ordered.T,
-        u=None,
-        s=sm
-    )
-
-    u_new = np.linspace(
-        u.min(),
-        u.max(),
-        len(c_ordered) * 4
-    )
-
-    x_new, y_new = splev(u_new, tck)
-
-    return x_new, y_new
-
-
-# ============================================================
-# ORIGINAL: CONTOUR LENGTH
-# ============================================================
-
-def dl(x, y):
-
-    dl = np.sum(
-        np.array([
-            math.dist(
-                (x[i-1], y[i-1]),
-                (x[i], y[i])
-            )
-            for i in range(1, len(x))
-        ])
-    )
-
-    return dl * PixelScale
-
-
-# ============================================================
-# ORIGINAL: PERSISTENCE LENGTH EQUATION
-# ============================================================
-
-def PersistenceLengthFunction(x, Lp):
-
-    y = 8 * (Lp**2) * (
-        np.exp(-(x / (2 * Lp)))
-        - 1
-        + (x / (2 * Lp))
-    )
-
-    return y
-
-
-# ============================================================
-# NEW: VALIDATE OPEN FILAMENT TRACKS
-# ============================================================
-
+# NEW: exclude closed loops and tracks without exactly two end points.
 def valid_open_track(img, region):
-
     if region.area < 12:
         return False
-
     y0, x0, y1, x1 = region.bbox
+    local = np.pad(img[y0:y1, x0:x1] == region.label, 1)
+    neighbours = convolve(local.astype(int), np.ones((3,3), int), mode="constant") - local
+    return np.count_nonzero(local & (neighbours == 1)) == 2
 
-    local = np.pad(
-        img[y0:y1, x0:x1] == region.label,
-        1
-    )
-
-    neighbours = convolve(
-        local.astype(int),
-        np.ones((3, 3), int),
-        mode="constant"
-    ) - local
-
-    return np.count_nonzero(
-        local & (neighbours == 1)
-    ) == 2
-
-
-# ============================================================
-# CHANGED: FASTER SLIDING WINDOW ANALYSIS
-# ============================================================
-
+# ===== CHANGED: same original sliding-window method, vectorised =====
 def SplitFilaments_DistBetweenEnds_array(image):
-
     img = label(image)
-
-    DistARRAY = []
-    LengthArray = []
+    DistARRAY, LengthArray = [], []
     count = 0
-
     for region in regionprops(img):
-
         coordinates = region.coords
         labeln = region.label
-
         if not valid_open_track(img, region):
             continue
-
-        c_ord = ordered_coordinates(
-            img,
-            labeln,
-            coordinates
-        )
-
-        x, y = polynomial_curve_fit(c_ord, 10)
-
-        Window = 40
-
+        c_ord = ordered_coordinates(img, labeln, coordinates)
+        x, y = polynomial_curve_fit(c_ord, 10)  # original smoothing parameter
+        Window = 40  # original sliding window size (interpolated coordinates)
         if len(x) < Window:
             continue
-
         count += 1
-
-        # Vectorised calculation of contour lengths
-        arc = np.r_[
-            0.,
-            np.cumsum(
-                np.hypot(np.diff(x), np.diff(y))
-            )
-        ] * PixelScale
-
-        for W in range(Window, len(x) + 1, Window):
-
-            EndsD = (
-                (x[W-1:] - x[:len(x)-W+1])**2
-                + (y[W-1:] - y[:len(y)-W+1])**2
-            ) * PixelScale**2
-
-            l = (
-                arc[W-1:]
-                - arc[:len(arc)-W+1]
-            )
-
+        # Original dl() sums consecutive distances. Cumulative sum computes
+        # exactly the same contour length for each window, without Python loops.
+        arc = np.r_[0., np.cumsum(np.hypot(np.diff(x), np.diff(y)))] * PixelScale
+        for W in range(Window, len(x)+1, Window):
+            EndsD = ((x[W-1:] - x[:len(x)-W+1])**2 +
+                     (y[W-1:] - y[:len(y)-W+1])**2) * PixelScale**2
+            l = arc[W-1:] - arc[:len(arc)-W+1]
             DistARRAY.append(EndsD)
             LengthArray.append(l)
-
     if not DistARRAY:
         return np.array([]), np.array([]), 0
+    return np.concatenate(LengthArray), np.concatenate(DistARRAY), count
 
-    return (
-        np.concatenate(LengthArray),
-        np.concatenate(DistARRAY),
-        count
-    )
-
-
-# ============================================================
-# CHANGED: PERSISTENCE LENGTH FITTING
-# ============================================================
-
-def persistenceLength(df, label, output):
-
+# ===== CHANGED: original binned fit with metadata scale and fit output =====
+def persistenceLength(df, label, output, pdf_path):
     if df.empty:
-        raise ValueError("No usable filaments detected.")
-
-    UnitLength = PixelScale
-
-    mx = df["FilamentLength_(um)"].max()
-
-    bins = (
-        np.arange(int(np.ceil(mx / UnitLength)) + 2)
-        * UnitLength
-    )
-
-    cols = [
-        "FilamentLength_(um)",
-        "End2EndDistance**2(um**2)"
-    ]
-
+        raise ValueError("No usable filaments. Inspect segmentation; do not report a fit.")
+    UnitLength = PixelScale  # original 0.065 replaced with metadata calibration
+    mx = df['FilamentLength_(um)'].max()
+    bins = np.arange(int(np.ceil(mx / UnitLength)) + 2) * UnitLength
+    cols = ['FilamentLength_(um)', 'End2EndDistance**2(um**2)']
     cut_bins = pd.cut(df[cols[0]], bins)
-
-    dff = df[cols].groupby(
-        cut_bins,
-        observed=False
-    ).mean()
-
-    dff["No_of_Datapoints"] = df.groupby(
-        cut_bins,
-        observed=False
-    ).size()
-
+    dff = df[cols].groupby(cut_bins, observed=False).mean()
+    dff['No_of_Datapoints'] = df.groupby(cut_bins, observed=False).size()
     dff2 = dff.dropna().copy()
-
-    fitted = dff2[
-        dff2[cols[0]] < FIT_MAX_LENGTH
-    ].copy()
-
-    x1 = fitted[cols[0]].to_numpy()
-    y1 = fitted[cols[1]].to_numpy()
-
-    n1 = fitted["No_of_Datapoints"].sum()
-
+    # Use mean measured length in each bin (rather than upper bin edge).
+    fitted = dff2[dff2[cols[0]] < FIT_MAX_LENGTH].copy()
+    x1, y1 = fitted[cols[0]].to_numpy(), fitted[cols[1]].to_numpy()
+    n1 = fitted['No_of_Datapoints'].sum()
     if len(x1) < 3:
-        raise ValueError("Insufficient contour length bins.")
-
-    parameter1, covariance = curve_fit(
-        PersistenceLengthFunction,
-        x1,
-        y1,
-        p0=[15],
-        bounds=(1e-6, np.inf)
-    )
-
+        raise ValueError("Too few populated contour-length bins for a meaningful fit.")
+    parameter1, covariance = curve_fit(PersistenceLengthFunction, x1, y1,
+                                        p0=[15], bounds=(1e-6, np.inf))
     lp = parameter1[0]
     perr = np.sqrt(np.diag(covariance))[0]
-
     fig, ax = plt.subplots(figsize=(6, 4.5))
-
-    ax.plot(
-        x1,
-        y1,
-        "o",
-        label="Data",
-        markersize=3
-    )
-
-    ax.plot(
-        x1,
-        PersistenceLengthFunction(x1, lp),
-        "-",
-        label=f"Fit ($L_p$ = {lp:.2f} ± {perr:.2f} µm)"
-    )
-
-    ax.set(
-        xlabel="Filament contour length (µm)",
-        ylabel=r"$\langle R^2\rangle$ (µm²)",
-        title=f"Actin persistence length: {label}"
-    )
-
+    ax.plot(x1, y1, 'o', label='Data', markersize=3)
+    fit_y = PersistenceLengthFunction(x1, lp)
+    ax.plot(x1, fit_y, '-',
+            label=f'Fit ($L_p$ = {lp:.2f} ± {perr:.2f} µm)')
+    ax.set(xlabel='Filament contour length (µm)', ylabel=r'$\langle R^2\rangle$ (µm²)',
+           title=label)
     ax.legend()
-
     fig.tight_layout()
-
-    fig.savefig(
-        output / "persistence_length_fit.png",
-        dpi=300
-    )
-
+    # CHANGED: one vector PDF per condition in the script folder.
+    fig.savefig(pdf_path, format='pdf', bbox_inches='tight')
     plt.close(fig)
+    # NEW: export exactly the plotted x, measured y and fitted y values.
+    plot_data = pd.DataFrame({
+        'Contour length (µm)': x1,
+        'Mean squared end-to-end distance (µm²)': y1,
+        'Fitted squared end-to-end distance (µm²)': fit_y,
+        'Overlapping window count': fitted['No_of_Datapoints'].to_numpy()
+    })
+    plot_data.to_csv(output / 'binned_fit_data.csv', index=False)
+    print(f'Persistence length of {label} = {lp:.2f} ± {perr:.2f} µm; {n1} overlapping window measurements')
+    print("Uncertainty is the formal fit SE, NOT independent biological replicate uncertainty.")
+    return lp, perr, int(n1), plot_data
 
-    fitted.to_csv(
-        output / "binned_fit_data.csv",
-        index=False
-    )
-
-    print(
-        f"Persistence length of {label} = "
-        f"{lp:.2f} ± {perr:.2f} µm"
-    )
-
-    print(f"Overlapping window measurements: {n1}")
-
-    print(
-        "Uncertainty represents the formal fitting "
-        "standard error, not biological replicate uncertainty."
-    )
-
-    return lp, perr, int(n1)
-
-
-# ============================================================
-# NEW: OPTIONAL METHODOLOGY IMAGES
-# ============================================================
-# This section does not affect persistence length calculations.
-# ============================================================
-
+# ===== CHANGED: OPTIONAL methodology images (separate PNG files) =====
 def show_methodology(raw, seg, skel, frame_name, output):
-
     h, w = raw.shape
-
     x0, y0, x1, y1 = PREVIEW_CROP or (0, 0, w, h)
-
     if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
-        raise ValueError("Preview crop outside image boundaries.")
+        raise ValueError("PREVIEW_CROP must be within the image dimensions.")
+    vmin, vmax = np.percentile(raw[y0:y1, x0:x1], [5, 99.7])
 
-    vmin, vmax = np.percentile(
-        raw[y0:y1, x0:x1],
-        [5, 99.7]
-    )
-
-    # Obtain cleaned segmentation mask
-    clean_mask = clear_border(
-        remove_small_objects(
-            seg.astype(bool),
-            min_size=MIN_MASK_AREA,
-            connectivity=1
-        )
-    )
-
-    # Skeleton before cutting
+    # NEW: recover the intermediate skeleton before removing intersections.
+    # This is for visualisation only; the main analysis still uses skel.
+    clean_mask = clear_border(remove_small_objects(seg.astype(bool),
+                                                   min_size=MIN_MASK_AREA,
+                                                   connectivity=1))
     uncut_skeleton = skeletonize(clean_mask)
-
     uncut_skeleton[[0, -1], :] = False
     uncut_skeleton[:, [0, -1]] = False
 
-    # Rainbow identification after cutting
+    # NEW: assign every connected track a rainbow colour AFTER cutting.
     img = label(skel)
-
-    rainbow = plt.get_cmap("gist_rainbow")
-
-    colors = rainbow(
-        np.linspace(0, 1, int(img.max()) + 1)
-    )
-
-    colors[1:] = colors[1:][
-        np.random.default_rng(0).permutation(
-            int(img.max())
-        )
-    ]
-
+    rainbow = plt.get_cmap('gist_rainbow')
+    colors = rainbow(np.linspace(0, 1, int(img.max()) + 1))
+    # Shuffle reproducibly so nearby tracks are not assigned almost identical hues.
+    colors[1:] = colors[1:][np.random.default_rng(0).permutation(int(img.max()))]
     colors[1:, :3] = 0.18 + 0.82 * colors[1:, :3]
-
-    # Set background to black
-    colors[0] = (0, 0, 0, 1)
-
+    colors[0] = (0, 0, 0, 1)  # black background
     identified = colors[img]
 
-    # Name output files
-    prefix = Path(
-        frame_name.split(", frame")[0]
-    ).name.split("_MMStack")[0]
-
-    prefix = re.sub(
-        r"[^A-Za-z0-9_-]",
-        "_",
-        prefix
-    )
-
+    # NEW: save each image separately, same crop, scale and dimensions.
+    # No titles or axes in the exported images: add panel labels in PowerPoint.
+    prefix = Path(frame_name.split(', frame')[0]).name.split('_MMStack')[0]
+    prefix = re.sub(r'[^A-Za-z0-9_-]', '_', prefix)
     views = [
-        (
-            "01_raw",
-            "Raw fluorescence",
-            raw,
-            "gray",
-            vmin,
-            vmax
-        ),
-        (
-            "02_segmentation",
-            "Segmentation",
-            clean_mask,
-            "gray",
-            0,
-            1
-        ),
-        (
-            "03_uncut_skeleton",
-            "Skeleton before cutting",
-            uncut_skeleton,
-            "gray",
-            0,
-            1
-        ),
-        (
-            "04_cleaned_skeleton",
-            "Cleaned skeleton",
-            skel,
-            "gray",
-            0,
-            1
-        ),
-        (
-            "05_rainbow_identification",
-            "Individual tracks after cutting",
-            identified,
-            None,
-            None,
-            None
-        ),
-        (
-            "06_smoothed_contours",
-            "Smoothed contours",
-            raw,
-            "gray",
-            vmin,
-            vmax
-        ),
+        ('01_raw', 'Raw fluorescence', raw, 'gray', vmin, vmax),
+        ('02_segmentation', 'Segmentation', clean_mask, 'gray', 0, 1),
+        ('03_uncut_skeleton', 'Skeleton before cutting', uncut_skeleton, 'gray', 0, 1),
+        ('04_cleaned_skeleton', 'Cleaned skeleton', skel, 'gray', 0, 1),
+        ('05_rainbow_identification', 'Individual tracks after cutting', identified, None, None, None),
+        ('06_smoothed_contours', 'Smoothed contours', raw, 'gray', vmin, vmax),
     ]
-
     figures = []
-
     for filename, title, data, cmap, lo, hi in views:
-
-        # Preserve native pixel dimensions
-        fig = plt.figure(
-            figsize=(
-                (x1-x0) / 100,
-                (y1-y0) / 100
-            ),
-            dpi=100
-        )
-
+        # CHANGED: export at native pixel dimensions for Fiji calibration.
+        fig = plt.figure(figsize=((x1-x0)/100, (y1-y0)/100), dpi=100)
         ax = fig.add_axes([0, 0, 1, 1])
+        ax.imshow(data, cmap=cmap, vmin=lo, vmax=hi, interpolation='nearest')
 
-        ax.imshow(
-            data,
-            cmap=cmap,
-            vmin=lo,
-            vmax=hi,
-            interpolation="nearest"
-        )
-
-        # Display smoothed contours in bright blue
-        if filename == "06_smoothed_contours":
-
+        if filename == '06_smoothed_contours':
             for region in regionprops(img):
-
                 if not valid_open_track(img, region):
                     continue
-
-                c_ord = ordered_coordinates(
-                    img,
-                    region.label,
-                    region.coords
-                )
-
+                c_ord = ordered_coordinates(img, region.label, region.coords)
                 x, y = polynomial_curve_fit(c_ord, 10)
-
-                ax.plot(
-                    x,
-                    y,
-                    color="#009DFF",
-                    linewidth=1.0
-                )
-
-        # No axes, titles or scale bars on exported images
-        ax.axis("off")
-
-        ax.set_xlim(x0 - 0.5, x1 - 0.5)
-        ax.set_ylim(y1 - 0.5, y0 - 0.5)
-
-        fig.savefig(
-            output / f"{prefix}_{filename}.png",
-            dpi=100
-        )
-
+                # NEW: bright blue instead of lime green.
+                ax.plot(x, y, color='#009DFF', linewidth=1.0)
+        ax.axis('off')
+        ax.set_xlim(x0-0.5, x1-0.5)
+        ax.set_ylim(y1-0.5, y0-0.5)
+        # CHANGED: no scale bars; add calibrated bars in Fiji instead.
+        fig.savefig(output / f'{prefix}_{filename}.png', dpi=100)
         try:
             fig.canvas.manager.set_window_title(title)
-
         except AttributeError:
             pass
-
         figures.append(fig)
 
     plt.show()
-
     for fig in figures:
         plt.close(fig)
 
-
-# ============================================================
-# NEW: PROCESS ALL IMAGES AS ONE STACK
-# ============================================================
-
-def main():
-
+# ===== CHANGED: process one condition, then repeat for A–H =====
+def analyse_condition(condition, salt, input_path):
     global PixelScale
-
-    Image, names, PixelScale = load_stack(INPUT_PATH)
-
+    Image, names, PixelScale, excluded = load_stack(input_path)
+    Image, names, manifest = select_images(Image, names, condition)
     fn, rn, cn = Image.shape
-
-    print(
-        f"{CONDITION}: {fn} images, "
-        f"{rn} × {cn} pixels"
-    )
-
-    print(f"Metadata pixel size: {PixelScale} µm/pixel")
-
-    output = OUTPUT_DIR / CONDITION
+    print(f'{condition} — {salt}: {fn} images, {rn} × {cn} px; {PixelScale} µm/pixel', flush=True)
+    output = OUTPUT_DIR / condition
     output.mkdir(parents=True, exist_ok=True)
-
-    seg_stack = np.empty(
-        (fn, rn, cn),
-        dtype=bool
-    )
-
-    skel_stack = np.empty(
-        (fn, rn, cn),
-        dtype=bool
-    )
-
-    Length = []
-    EndDistance = []
-    qc = []
-
-    # Analyse all the images
-    for f in range(fn):
-
+    manifest.to_csv(output / "image_selection.csv", index=False)
+    seg_stack = np.empty((fn,rn,cn), dtype=bool)
+    skel_stack = np.empty((fn,rn,cn), dtype=bool)
+    Length, EndDistance, qc = [], [], []
+    for f in range(fn):  # original per-frame processing, no manual segmentation
         seg_stack[f] = segmentation(Image[f])
-
         skel_stack[f] = skeletonization(seg_stack[f])
-
-        L, R2, count = (
-            SplitFilaments_DistBetweenEnds_array(
-                skel_stack[f]
-            )
-        )
-
+        L, R2, count = SplitFilaments_DistBetweenEnds_array(skel_stack[f])
         Length.append(L)
         EndDistance.append(R2)
-
-        qc.append({
-            "image": names[f],
-            "filament_tracks_used": count,
-            "overlapping_window_measurements": len(L),
-            "mask_fraction": seg_stack[f].mean()
-        })
-
-        print(
-            f"{f+1}/{fn}: {names[f]} | "
-            f"{count} analysed tracks",
-            flush=True
-        )
-
-    # Combine measurements across the condition
-    dfe = pd.DataFrame({
-        "FilamentLength_(um)": np.concatenate(Length),
-        "End2EndDistance**2(um**2)": np.concatenate(
-            EndDistance
-        )
-    })
-
-    dfe.to_csv(
-        output / "length_measurements.csv",
-        index=False
-    )
-
-    pd.DataFrame(qc).to_csv(
-        output / "frame_QC.csv",
-        index=False
-    )
-
-    # Save image stacks with calibrated metadata
+        qc.append({'image': names[f], 'filament_tracks_used': count,
+                   'overlapping_window_measurements': len(L),
+                   'mask_fraction': seg_stack[f].mean()})
+        print(f'{f+1}/{fn}: {names[f]} | {count} analysed tracks', flush=True)
+    dfe = pd.DataFrame({'FilamentLength_(um)': np.concatenate(Length),
+                        'End2EndDistance**2(um**2)': np.concatenate(EndDistance)})
+    dfe.to_csv(output / 'length_measurements.csv', index=False)
+    pd.DataFrame(qc).to_csv(output / 'frame_QC.csv', index=False)
     if SAVE_STACKS:
-
-        metadata = {
-            "axes": "TYX",
-            "PhysicalSizeX": PixelScale,
-            "PhysicalSizeY": PixelScale,
-            "PhysicalSizeXUnit": "µm",
-            "PhysicalSizeYUnit": "µm"
-        }
-
-        for name, stack in [
-            ("raw", Image),
-            ("segmented", seg_stack.astype("uint8") * 255),
-            ("skeleton", skel_stack.astype("uint8") * 255)
-        ]:
-
-            imwrite(
-                output / f"{name}_stack.ome.tif",
-                stack,
-                ome=True,
-                photometric="minisblack",
-                metadata=metadata
-            )
-
-    # Calculate persistence length
-    lp, se, n = persistenceLength(
-        dfe,
-        CONDITION,
-        output
-    )
-
-    pd.DataFrame([{
-        "condition": CONDITION,
-        "images": fn,
-        "pixel_size_um": PixelScale,
-        "Lp_um": lp,
-        "fit_SE_um": se,
-        "filament_tracks_used": sum(
-            r["filament_tracks_used"]
-            for r in qc
-        ),
-        "overlapping_windows_in_fit": n
-    }]).to_csv(
-        output / "persistence_summary.csv",
-        index=False
-    )
-
-    print(f"Outputs saved in: {output}")
-
-    # ========================================================
-    # OPTIONAL: COMMENT OUT THIS SECTION TO SKIP THE IMAGES
-    # ========================================================
-
-    if SHOW_METHODOLOGY:
-
+        # OME axes TYX used as an index of fields of view, not a time series.
+        metadata = {'axes': 'TYX', 'PhysicalSizeX': PixelScale, 'PhysicalSizeY': PixelScale,
+                    'PhysicalSizeXUnit': 'µm', 'PhysicalSizeYUnit': 'µm'}
+        for name, stack in [('raw', Image), ('segmented', seg_stack.astype('uint8')*255),
+                            ('skeleton', skel_stack.astype('uint8')*255)]:
+            imwrite(output / f'{name}_stack.ome.tif', stack, ome=True,
+                    photometric='minisblack', metadata=metadata)
+    # CHANGED: use a descriptive salt concentration label and PDF filename.
+    pdf_path = BASE_DIR / f"{condition}_{salt.replace(' ', '_')}.pdf"
+    # Graph title uses the ion rather than the salt formula, with original allocation.
+    graph_label = condition[-1] + " " + salt.replace("MgCl2", "Mg²⁺").replace("KCl", "K⁺").replace(" mM", "mM")
+    lp, se, n, plot_data = persistenceLength(dfe, graph_label, output, pdf_path)
+    summary = {'condition': condition, 'added_salt': salt, 'images': fn,
+               'pixel_size_um': PixelScale, 'Lp_um': lp, 'fit_SE_um': se,
+               'filament_tracks_used': sum(r['filament_tracks_used'] for r in qc),
+               'overlapping_windows_in_fit': n, 'pdf_file': pdf_path.name,
+               'excluded_z_stacks': len(excluded), 'excluded_files': '; '.join(excluded),
+               'random_seed': RANDOM_SEED, 'eligible_images': int((manifest['status'] != 'excluded by QC').sum()),
+               'graph_label': graph_label, 'status': 'ok'}
+    pd.DataFrame([summary]).to_csv(output / 'persistence_summary.csv', index=False)
+    print(f'PDF saved: {pdf_path}', flush=True)
+    print(f'Outputs: {output}')
+    # OPTIONAL: comment out these 3 lines OR set SHOW_METHODOLOGY=False.
+    if SHOW_METHODOLOGY and PREVIEW_CONDITION in (None, condition):
         f = PREVIEW_INDEX
+        show_methodology(Image[f], seg_stack[f], skel_stack[f], names[f], output)
+    return summary, plot_data, manifest
 
-        show_methodology(
-            Image[f],
-            seg_stack[f],
-            skel_stack[f],
-            names[f],
-            output
-        )
+# NEW: loop through the eight concentrations without mixing their data.
+def main():
+    if not LAB_FOLDER.is_dir():
+        raise FileNotFoundError(f'Lab 3 folder not found: {LAB_FOLDER}')
+    summaries = []
+    tables = {}
+    selections = []
+    for condition, salt in CONDITIONS.items():
+        print(f'\n--- {condition}: {salt} added ---', flush=True)
+        try:
+            summary, plot_data, manifest = analyse_condition(condition, salt, LAB_FOLDER / condition)
+            summaries.append(summary)
+            tables[condition[-1]] = plot_data
+            selections.append(manifest)
+        except Exception as exc:
+            # Continue with remaining conditions; never report a failed fit as valid.
+            print(f'FAILED {condition}: {exc}', flush=True)
+            summaries.append({'condition': condition, 'added_salt': salt,
+                              'status': f'FAILED: {exc}'})
+        # Save progress after each condition, even if a later one fails.
+        pd.DataFrame(summaries).to_csv(BASE_DIR / 'Lab3_Persistence_Summary.csv', index=False)
+    # NEW: a single Excel file with a separate sheet for every graph.
+    # Original per-segment raw measurement CSVs remain in Actin_results.
+    excel_path = BASE_DIR / 'Lab3_Plot_Data.xlsx'
+    with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+        pd.DataFrame(summaries).to_excel(writer, sheet_name='Summary', index=False)
+        if selections:
+            pd.concat(selections, ignore_index=True).to_excel(writer, sheet_name='Image selection', index=False)
+        for letter, table in tables.items():
+            table.to_excel(writer, sheet_name=letter, index=False)
+        # Practical formatting for copying data into Excel charts.
+        for ws in writer.sheets.values():
+            ws.freeze_panes = 'A2'
+            ws.auto_filter.ref = ws.dimensions
+            for column in ws.columns:
+                from openpyxl.utils import get_column_letter
+                width = min(80, max(len(str(c.value or '')) for c in column) + 3)
+                ws.column_dimensions[get_column_letter(column[0].column)].width = max(14, width)
+    print(f'Excel plot data saved: {excel_path}', flush=True)
+    failures = [r['condition'] for r in summaries if r['status'] != 'ok']
+    print(f'\nCompleted {len(summaries)-len(failures)}/{len(CONDITIONS)} conditions.')
+    if failures:
+        print(f'Failed conditions: {", ".join(failures)}. Check the summary CSV.')
+    print(f'Graphs and summary saved in: {BASE_DIR}')
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
+
