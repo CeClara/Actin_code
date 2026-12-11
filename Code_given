@@ -1,0 +1,473 @@
+'''Mechanical parameters of the actin filament can be calculated by quantitative analysis of microscopy images. One such parameter is the **Persistence length** ($L_{p}$). Persistence length of a filament is the length over which the thermal bending of the filament becomes appreciable, providing a measure of the filament's flexibility. In the literature, the persistence length varies significantly among different biopolymers. Highly flexible DNA polymers have an $L_{p}$ on the order of nanometers (~50 nm), while semi-flexible actin filaments have an $L_{p}$ on the order of micrometers (10–17 µm) [Gittes et al., 1993; Howard, 2001; Wisanpitayakorn et al., 2022]. For rigid microtubules, the reported persistence length is in the millimeter range (around 6 mm).
+
+Here, we use quantitative image analysis tools from python to estimate actin filament persistence length, enabling us to compare the mechanical properties of actin under different experimental conditions.  
+
+## Image analysis 
+
+First step in the analysis is to extract the coordinates of all the actin filaments from the microscopy image. We will follow the pipeline outlined in the figure below:
+
+![Image analysis Pipeline](./Actin_LP_text_figures/Im_analyis_pipeline.png)
+
+1.   Actin filament is seperated from the background- **segmentation**
+2.   Actin filament is reduced to a 1-pixel width representation- **skeletonization**
+3.   1-pixel skeleton is smoothened by polynomial curve fitting
+4.   $x,y$ coordinates of all the filaments are extracted from the fitted curve
+
+
+The extracted 2D coordinates of the actin filaments are then used to estimate the effective persistence length of actin in the next step.
+
+For each filament we calculate two types of lengths.
+1. Contour length (L)
+2. Distance between the two extreme ends of the filament- End to end distance (R)
+
+![E2E_dist](./Actin_LP_text_figures/E2E_dist.png)
+
+The persistence length will be estimated by the statistical analysis of the end to end distance of an ensemble of actin filaments. Analysis of the end to end distance is used when the lengths of filaments imaged are comparable to their $L_{p}$ [Howard, 2001]. 
+
+When the actin filament starts to bend, the end-to-end distance becomes appreciably shorter than the contour length. The equation below describes the relationship between the mean squared end-to-end distance and the contour length:
+
+\begin{equation}
+< R^{2}> = 8L_{p}^{2}\left [ \exp(-\frac{L}{2L_{p}})-1+\frac{L}{2L_{p}} \right ]
+\end{equation}
+
+After we have the values of $L$ and $R$ for all the actin filaments, we will then plot $L$ against mean squared end to end distance ($< R^{2}>$). $L_{p}$ is then calculated by fitting a curve described by the above equation.
+
+![Lp_curvefitPLOT](./Actin_LP_text_figures/Lp_curvefitPLOT.png)
+
+### References
+
+Gittes, F., Mickey, B., Nettleton, J., & Howard, J. (1993). Flexural rigidity of microtubules and actin filaments measured from thermal fluctuations in shape. J Cell Biol, 120(4), 923-934. https://doi.org/10.1083/jcb.120.4.923 
+
+Howard, J. (2001). Mechanics of motor proteins and the cytoskeleton. Sinauer Associates, Publishers. 
+
+Wisanpitayakorn, P., Mickolajczyk, K. J., Hancock, W. O., Vidali, L., & Tuzel, E. (2022). Measurement of the persistence length of cytoskeletal filaments using curvature distributions. Biophys J, 121(10), 1813-1822. https://doi.org/10.1016/j.bpj.2022.04.020
+
+---'''
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.ndimage import convolve
+from skimage.io import imread
+from skimage.color import rgb2gray
+from skimage.filters import sobel_v, sobel_h    #edge enhancement filters
+
+''' Load the original image'''
+original_image = imread('./Actin_LP_text_figures/curly_banner.png')
+original_image = rgb2gray(original_image)
+#print('original image=\n', original_image)
+
+''' Create the filter matrix'''
+filter_kernel = (1 / 9) * np.ones((5, 5))
+
+''' apply the filter on the oroginal image'''
+Filtered_image = convolve(original_image, filter_kernel , output = np.float32, mode ='constant', cval = 0.0)
+
+'''' Plot the images'''
+plt.imshow(original_image, cmap ='gray')
+plt.title('original image')
+plt.show()
+
+print('Filter=\n', filter_kernel)
+
+plt.imshow(Filtered_image, cmap ='gray')
+plt.title('Filtered Image')
+plt.show()
+
+
+#import required libraries
+
+import math
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import skimage as sk
+from tifffile import imread
+from skimage.io import imsave
+from skimage.exposure import equalize_adapthist
+from skimage.filters import gaussian, sato, laplace, rank
+from skimage.morphology import remove_small_objects, skeletonize, disk, binary_opening
+# define the segmentation function
+
+def segmentation(im):
+
+  background_gaussian = gaussian(im, sigma = 3, preserve_range = True)  #Blur the image to reduce noise
+  lap = laplace(background_gaussian, ksize = 10, mask = None)   #Enhance edges using Laplacian filter
+  satoFilt = sato(lap, black_ridges = False, sigmas = [7])  #Enhance tubular structures 
+
+  sato_CLAHE = equalize_adapthist(satoFilt/255, kernel_size = (25,25))  #Improve the signal intensity by histogram equalisation
+  sato_CLAHEunint8 = sk.img_as_ubyte(sato_CLAHE)  #Convert the image to unsigned 8 bit integer format for local otsu thresholding
+
+  '''Local thresholding using Otsu's method'''
+  radius = 300
+  selem = disk(radius)
+  local_otsu = rank.otsu(sato_CLAHEunint8, selem)
+  binary_SATCLAH = sato_CLAHEunint8 >= local_otsu   #Generate a binary mask of segmented actin fialments
+  #seg_opening=binary_opening(binary_SATCLAH, disk(4))
+
+  return binary_SATCLAH
+
+Image = imread('Data/TestData-SLB_curly.tif')        #load the image stack
+fn, rn, cn = Image.shape
+seg_stack = np.empty((fn,rn,cn),np.uint8)        #Initialise an empty array to store generated segmentation images
+
+'''loop through the total number of frames/images in the stack and apply the segmentation function'''
+for f in range(fn):        #fn= total number of frames
+      seg_stack[f,:,:] = segmentation(Image[f,:,:])
+
+Image = imread('Data/TestData-SLB_curly.tif')        #load the image stack
+print(f'Raw image dimension = {Image.shape}')   #print the shape of the image stack to check whether it is loaded correctly
+#Image = Image.transpose(2,0,1)
+seg_stack = imread('Data/TestData-SLB_curly_segmentation.tif')  #load the segmentation stack
+print(f'Segmentation stack dimension = {seg_stack.shape}')
+#seg_stack = seg_stack.transpose(2,0,1)
+
+plt.imshow(Image[0,:,:], cmap ='gray')
+plt.title('Raw Image')
+plt.show()
+
+plt.imshow(seg_stack[0,:,:], cmap='gray')
+plt.title('Actin segmentation')
+plt.show()
+
+import numpy as np
+from scipy.ndimage import convolve
+from skimage.measure import label
+from skimage.morphology import skeletonize
+from skimage.segmentation import clear_border
+
+
+def remove_intersections_n_short_skeletons(binary, max_spur_length=5):
+
+    '''remove short side branches (spurs) formed by improper skeletonization before detecting intersections'''
+    skel = binary.astype(bool)
+
+    kernel = np.ones((3, 3), int)
+    kernel[1, 1] = 0
+    n_neighbours = convolve(skel.astype(int), kernel, mode='constant') * skel    #count number of bright neighbours for every pixel
+
+    junctions = skel & (n_neighbours >= 3)    # image of junctions (pixels with 3+ neighbours)
+    endpoints = skel & (n_neighbours == 1)    # image of free branch ends (pixels just with 1 neighbour)
+
+    branches = label(skel & ~junctions, connectivity=2)    #split skeleton at junctions and label each branch
+    near_junction = convolve(junctions.astype(int), np.ones((3, 3), int), mode='constant') > 0    #8 neighboured pixels adjacent to a junction and the junction pixel itself
+
+    pruned = skel.copy()
+    for b in range(1, branches.max() + 1):    #loop through each branch
+        branch = branches == b
+        if branch.sum() <= max_spur_length and (branch & endpoints).any() and (branch & near_junction).any():  # detect whether the bracnch is a short side branch
+            pruned[branch] = False    #remove short side branch touching a junction
+
+    pruned = skeletonize(pruned)    #clean up any 1-pixel stub left at the junction
+
+    img = np.zeros(pruned.shape)
+    img[pruned == True] = 1    #convert boolean to binary image (0s and 1s)
+
+    '''detect intersection points and set to zero'''
+    pnts = np.argwhere(img == 1)
+    for i, p in enumerate(pnts):
+        y = p[0]
+        x = p[1]
+        n = 0
+        n = img[y-1,x] + img[y-1,x-1] + img[y-1,x+1] + img[y,x-1] + img[y,x+1] + img[y+1,x] + img[y+1,x-1] + img[y+1,x+1]    # n = number of bright neighbours
+        if n >= 3:
+            img[y,x] = 0; img[y-1,x] = 0; img[y-1,x-1] = 0; img[y-1,x+1] = 0; img[y,x-1] = 0; img[y,x+1] = 0; img[y+1,x] = 0; img[y+1,x-1] = 0; img[y+1,x+1] = 0
+
+    img = clear_border(img)    #remove actin filaments touching the image border
+    label_image = label(img)    #label actin filaments to identify individual filaments
+    labelMAX = np.max(label_image)
+
+    '''remove short filaments produced after removal of intersection points'''
+    for l in range(1, labelMAX + 1):    #loop through each actin filament
+        coordinates = np.argwhere(label_image == l)
+        if len(coordinates) < 12:
+            img[coordinates[:, 0], coordinates[:, 1]] = 0    #set pixels of short filaments to zero
+        else:
+            pass
+
+    return img
+
+
+
+def skeletonization(seg):
+
+  seg[seg == 1] = 0   #set background pixels to zero
+  seg[seg == 2] = 1   #set filament pixels to one
+
+  rm_SO = remove_small_objects(seg > 0, min_size = 150, connectivity = 1)   #remove small objects 
+  skel_a = skeletonize(rm_SO)   #skeletonization
+
+  '''set border pixels to zero'''
+  border_size = 1   
+  skel_a[:, :border_size] = 0
+  skel_a[:, -border_size:] = 0
+  skel_a[:border_size, :] = 0
+  skel_a[-border_size:, :] = 0
+
+  skel = remove_intersections_n_short_skeletons(skel_a)
+  
+  return skel
+
+fn, rn, cn = seg_stack.shape
+skel_stack = np.empty((fn,rn,cn),np.uint8)      #Initialise an empty array to store generated skeleton images
+
+'''loop through the total number of frames/images in the stack and apply the skeletonization function'''
+for f in range(fn):        #fn= total number of frames
+      skel_stack[f,:,:] = skeletonization(seg_stack[f,:,:])
+
+
+
+plt.imshow(Image[0,:,:], cmap ='gray')
+plt.title('Raw Image')
+plt.show()
+
+plt.imshow(seg_stack[0,:,:], cmap='gray')
+plt.title('Actin segmentation')
+plt.show()
+
+plt.imshow(skel_stack[0,:,:], cmap='gray')
+plt.title('Actin skeleton')
+plt.show()
+
+
+def ordered_coordinates(img, l, pnts):   # l = label number of an actin filament, pnts= pixel coordinates of the same actin filament
+
+  ''' Find the extreme end pixel coordinate  of each filament skeleton'''
+  i_extremes = []
+  for i, p in enumerate(pnts):
+      y = p[0]
+      x = p[1]
+      n = 0
+      n = img[y-1,x] + img[y-1,x-1] + img[y-1,x+1] + img[y,x-1] + img[y,x+1] + img[y+1,x] + img[y+1,x-1] + img[y+1,x+1]
+      if n/l == 1:
+          i_extremes.append(i)
+  if len(i_extremes) >0:  # extreme point for open filament tracks
+      ind = i_extremes[0]
+  else:                   # extreme point for closed filament tracks like circles
+      ind = 0
+
+  ''' use the extreme point (pixel coordinate) to order all the pixel coordinates of the filament'''
+  points = list(zip(pnts.T[1], pnts.T[0]))
+  points_new = [ points.pop(ind) ]  # initialize a new list of points with the known first point
+  pcurr      = points_new[-1]       # initialize the current point (as the known point)
+  while len(points)>0:
+      d      = np.linalg.norm(np.array(points) - np.array(pcurr), axis=1)  # distances between pcurr and all other remaining points
+      ind    = d.argmin()                   # index of the closest point
+      points_new.append( points.pop(ind) )  # append the closest point to points_new
+      pcurr  = points_new[-1]               # update the current point
+
+  return np.array(points_new)   #array containing ordered pixel coordinates 
+
+
+
+from scipy.interpolate import splprep, splev
+
+def polynomial_curve_fit(c_ordered, sm):   #sm= smoothening parameter
+
+  tck, u = splprep(c_ordered.T, u = None, s = sm)    #parameters of the fitted smooth polynomial curve
+  u_new = np.linspace(u.min(), u.max(), len(c_ordered)*4)   #create the base array with desired length for extracting the smooth curve coordinates
+  x_new, y_new = splev(u_new, tck)  #new coordinates from the fitted smooth polynomial curve
+
+  return x_new, y_new  
+
+
+
+
+test_skel = skel_stack[0] #'example skeleton image'
+
+img = label(test_skel)
+labelMAX = np.max(img)
+
+plt.imshow(test_skel, cmap = 'gray')
+for l in range (1, labelMAX+1):    #loop through each actin filament
+    coordinates = np.argwhere(img == l)  #pixel coordinates
+    c_ord = ordered_coordinates(img , l, coordinates)   #ordered pixel coordinates
+    x , y = polynomial_curve_fit(c_ord , 10)    #coordinates of the fitted smooth polynomial curve
+    plt.scatter(x, y, s=0.5)    #plot the smoothed curve. s= thickness of the overlayed curve
+
+plt.show()
+plt.imshow(test_skel, cmap = 'gray')
+
+
+
+from numpy.lib.stride_tricks import sliding_window_view
+
+PixelScale = 0.065  # change according to pixel to micrometer conversion for your image
+
+def dl(x,y):  # a distance function which will be used to calculate the contour length of each filament
+  
+  dl = np.sum(np.array([math.dist((x[i-1],y[i-1]), (x[i],y[i])) for i in range(1,len(x))]))
+
+  return dl*PixelScale
+
+def SplitFilaments_DistBetweenEnds_array(image):
+  
+  img = label(image)  #label actin filaments to identify individual filaments
+  labelMAX = np.max(img)  #max label number in the image
+
+  DistARRAY = np.array([])  #array to store calculated end to end distances
+  LengthArray = np.array([])  #array to store calculated contour lengths
+  
+  for labeln in range (1, labelMAX+1):    #loop through each actin filament
+    coordinates= np.argwhere(img == labeln)  #pixel coordinates
+    c_ord = ordered_coordinates(img , labeln, coordinates)  #ordered pixel coordinates
+    x , y = polynomial_curve_fit(c_ord , 10)    #coordinates of the fitted smooth polynomial curve
+
+    '''Sliding window approach to split the filament to sub segments and calculate contour length, end to end distance'''
+    Window = 40  #size of the sliding window
+    M = np.arange(int(len(x)/Window) +1)  
+
+    if len(x) < Window:   # if the filament length is less than the sliding window size, skip to next filament
+        pass
+    else:
+        for i in M[1:]: 
+            W = Window * i
+            v_x = 0; v_y = 0
+            v_x = sliding_window_view(x, W)
+            v_y = sliding_window_view(y, W)
+
+            EndsD = np.array([(math.dist((v_x[i][0], v_y[i][0]), (v_x[i][-1], v_y[i][-1]) )*PixelScale)**2  for i in range(len(v_x))])  #calculate squared end to end distance for each segment
+            DistARRAY = np.concatenate((DistARRAY, EndsD))  #store calculated end to end distances
+
+
+            l = np.array([dl(v_x[i], v_y[i]) for i in range(len(v_x))]) # calculate contour length for each segment
+            LengthArray = np.concatenate((LengthArray, l )) #store calculated contour lengths
+
+  return LengthArray, DistARRAY #LengthArray= array containing calculated contour length, DistARRAY= array containing calculated end to end distance
+
+from numpy.lib.stride_tricks import sliding_window_view
+
+PixelScale = 0.065  # change according to pixel to micrometer conversion for your image
+
+def dl(x,y):  # a distance function which will be used to calculate the contour length of each filament
+  
+  dl = np.sum(np.array([math.dist((x[i-1],y[i-1]), (x[i],y[i])) for i in range(1,len(x))]))
+
+  return dl*PixelScale
+
+def SplitFilaments_DistBetweenEnds_array(image):
+  
+  img = label(image)  #label actin filaments to identify individual filaments
+  labelMAX = np.max(img)  #max label number in the image
+
+  DistARRAY = np.array([])  #array to store calculated end to end distances
+  LengthArray = np.array([])  #array to store calculated contour lengths
+  
+  for labeln in range (1, labelMAX+1):    #loop through each actin filament
+    coordinates= np.argwhere(img == labeln)  #pixel coordinates
+    c_ord = ordered_coordinates(img , labeln, coordinates)  #ordered pixel coordinates
+    x , y = polynomial_curve_fit(c_ord , 10)    #coordinates of the fitted smooth polynomial curve
+
+    '''Sliding window approach to split the filament to sub segments and calculate contour length, end to end distance'''
+    Window = 40  #size of the sliding window
+    M = np.arange(int(len(x)/Window) +1)  
+
+    if len(x) < Window:   # if the filament length is less than the sliding window size, skip to next filament
+        pass
+    else:
+        for i in M[1:]: 
+            W = Window * i
+            v_x = 0; v_y = 0
+            v_x = sliding_window_view(x, W)
+            v_y = sliding_window_view(y, W)
+
+            EndsD = np.array([(math.dist((v_x[i][0], v_y[i][0]), (v_x[i][-1], v_y[i][-1]) )*PixelScale)**2  for i in range(len(v_x))])  #calculate squared end to end distance for each segment
+            DistARRAY = np.concatenate((DistARRAY, EndsD))  #store calculated end to end distances
+
+
+            l = np.array([dl(v_x[i], v_y[i]) for i in range(len(v_x))]) # calculate contour length for each segment
+            LengthArray = np.concatenate((LengthArray, l )) #store calculated contour lengths
+
+  return LengthArray, DistARRAY #LengthArray= array containing calculated contour length, DistARRAY= array containing calculated end to end distance
+
+
+
+fn, rn, cn = skel_stack.shape
+
+Length = np.array([])
+EndDistance = np.array([])
+
+for f in range(fn):        #fn = total number of frames
+
+  FilamentLength, End2EndDistance = SplitFilaments_DistBetweenEnds_array(skel_stack[f,:,:])
+  EndDistance = np.concatenate([EndDistance, End2EndDistance])
+  Length = np.concatenate([Length, FilamentLength])
+
+'''Combine contour length and end to end distance calculated from all of the images to create a data frame (Table)'''
+dfe = pd.DataFrame({'FilamentLength_(um)':Length, 'End2EndDistance**2(um**2)':EndDistance})
+display(dfe.head()) #print the first few lines of the data frame
+
+
+from scipy.optimize import curve_fit
+
+def PersistenceLengthFunction(x, Lp): #definition of equation 1 mentioned in the beginning of the notebook
+  y = 8*(Lp**2)* (np.exp(-(x/(2*Lp)))-1 + (x/(2*Lp)) )
+  return y
+
+
+def persistenceLength(df, label):
+
+  mn = 0
+  mx = df['FilamentLength_(um)'].max()
+  print(f'Minimum filament length = {mn}, Maximum filament length = {mx}')
+  UnitLength = 0.065
+  
+  n_steps = int(np.ceil((mx - mn) / UnitLength)) + 1
+  bins = mn + np.arange(n_steps + 1) * UnitLength #create bins to group filaments with contour length in the same range
+
+  cols = ['FilamentLength_(um)', 'End2EndDistance**2(um**2)']
+  cut_bins = pd.cut(df['FilamentLength_(um)'], bins)
+  
+  dff = df[cols].groupby(cut_bins, observed=False).mean()  # calculate mean R^2 of each group
+  dff['No_of_Datapoints'] = df.groupby(cut_bins, observed=False).size()  # calculate no of filaments in each group and append as a column to the previous dataframe (dff)
+  print(len(dff['No_of_Datapoints']))
+  print(len(bins[1:]))
+  dff['LengthRange'] = dff.index.map(lambda interval: interval.right).astype(float) # dataframe column containing length range of each group
+  dff2 = dff[dff['End2EndDistance**2(um**2)'].notna()].copy()  #Remove all length range withount any actin filaments
+
+  ''' set a upper threshold for actin filament contour length to be used in the Lp analysis '''
+  t = 10  
+  x1 = dff2[dff2['LengthRange']<t]['LengthRange']
+  y1 = dff2[dff2['LengthRange']<t]['End2EndDistance**2(um**2)']
+  n1 = dff2[dff2['LengthRange']<t]['No_of_Datapoints']
+
+  ''' Extract the persistence length parameter by fitting the defined equation (PersistenceLengthFunction) '''
+  parameter1, covariance = curve_fit(PersistenceLengthFunction, x1, y1, 15) # 15 = initial guess for the Lp parameter, parameter1 is the estimated value of persistence length
+  perr = np.sqrt(np.diag(covariance))[0]  #error in curve fitting
+  fit_y1 = PersistenceLengthFunction(x1, parameter1[0])
+
+  ''' Plotting L vs <R^2> and the optimum fit '''
+  plt.plot(x1, y1, 'o', label = 'data', markersize = 3)
+  plt.plot(x1, fit_y1, '-', label = f'fit ($L_p$ = {round(parameter1[0], 2)} $±$ {round(perr,2)} $µm$)')
+  plt.legend()
+  plt.xlabel('Filament contour length (µm)')
+  plt.ylabel('$<R^2>$ ($µm^2$)')
+  plt.title(f'Actin $L_p$: {label}, nDATA = {n1.sum()}', weight='bold')
+  plt.show()
+
+  print(f'Persistence Length of {label} = {round(parameter1[0], 2)} +- {round(perr,2)} µm, nDATA={n1.sum()}')
+  return 0
+
+
+persistenceLength(dfe, 'test image')
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
